@@ -22,17 +22,22 @@ class Engine:
         self.tools_json = None
         self.agent = None
 
-    def load(self):
+    def _replace(self, tools_json, weights):
         from .. import Needle
-        self.agent = Needle(tools="[]", weights=self.weights)
-        self.tools_json = "[]"
+        fresh = Needle(tools=tools_json, weights=weights)
+        if self.agent is not None:
+            self.agent.close()
+        self.agent = fresh
+        self.tools_json = tools_json
+
+    def load(self):
+        with self.lock:
+            self._replace("[]", self.weights)
 
     def complete(self, tools_json, query):
-        from .. import Needle
         with self.lock:
             if self.agent is None or tools_json != self.tools_json:
-                self.agent = Needle(tools=tools_json, weights=self.weights)
-                self.tools_json = tools_json
+                self._replace(tools_json, self.weights)
             else:
                 self.agent.reset()
             return self.agent.complete(query)
@@ -46,11 +51,9 @@ class Engine:
 
     def load_weights(self, path):
         with self.lock:
+            self._replace("[]", path)
             self.weights = path
             self.name = os.path.basename(path)
-            self.agent = None
-            self.tools_json = None
-        self.load()
 
 
 _FT = {"running": False, "step": "", "log": [], "checkpoint": None, "error": None}
@@ -67,7 +70,8 @@ def _finetune_worker(tools_json, api_key, samples, engine):
     try:
         _FT.update(running=True, step="generating data", log=[], checkpoint=None, error=None)
         from ..model.build import build_main
-        from ..model.finetune import generate_dataset, finetune_local, DEFAULT_BASE
+        from ..model.finetune import finetune_local, DEFAULT_BASE
+        from ..model.generate import generate_dataset
 
         tools = json.loads(tools_json)
         rows = generate_dataset(
@@ -184,3 +188,5 @@ def main(args):
         server.serve_forever()
     except KeyboardInterrupt:
         server.shutdown()
+    finally:
+        engine.reset()
