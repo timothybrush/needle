@@ -39,7 +39,7 @@ serves the wrong numerics.
 DIRECTORY  (num_tensors records, {REC_SIZE} bytes each, no names):
   u8 dtype, u8 ndim, u16 _pad, u32 shape[4], u64 offset, u64 nbytes,
   u32 group_size, u32 bits.  dtype: 1=FP16, 2=FP32, 3=CQ (bits gives the
-  width: 1, 2, 3 or 4; 5 denotes ternary crumbs; this package writes 4), 4=RAW.
+  width: 1, 2, 3 or 4; 5 denotes ternary crumbs; this package writes 2 and 4), 4=RAW.
 
 TENSOR ORDER (what the runtime indexes by position):
   embedding; per layer [norm_in, q_proj, k_proj, v_proj,
@@ -96,7 +96,7 @@ import struct
 
 import numpy as np
 
-from .quantize import _cq_codebook_np, _cq_hadamard_np, TERNARY_BITS, WEIGHT_BITS
+from .quantize import _cq_codebook_np, _cq_hadamard_np, scheme_bits, TERNARY_BITS, WEIGHT_BITS
 
 TAG = 0x05E12A84
 ALIGN = 64
@@ -182,8 +182,8 @@ def _unpack_ternary_crumbs(packed, in_pad):
 
 
 def _cq_pack(w, bits, group):
-    if bits != WEIGHT_BITS:
-        raise ValueError(f"CQ packing supports bits={WEIGHT_BITS}; got bits={bits}")
+    if bits not in CB_BITS:
+        raise ValueError(f"CQ packing supports bits in {CB_BITS}; got bits={bits}")
     cb = _cq_codebook_np(bits, group)
     H = _cq_hadamard_np(group)
     out, D = w.shape
@@ -228,12 +228,18 @@ def _fp16(name, arr):
     return _Tensor(name, FP16, arr.shape, arr.tobytes())
 
 
+def _fp32(name, arr):
+    arr = np.ascontiguousarray(np.asarray(arr, np.float32))
+    return _Tensor(name, FP32, arr.shape, arr.tobytes())
+
+
 def _q(name, mat, bits, group):
+    bits = scheme_bits(name, bits)
     packed, norms = _cq_pack(np.asarray(mat, np.float32), bits, group)
     return _Tensor(name, CQ, mat.shape, packed.tobytes() + norms.tobytes(), group, bits)
 
 
-def _tensors(params, config, bits, group, audio=None):
+def _tensors(params, config, bits, group, tail=None):
     _, _, orders, heads, sub_dim, sites = _geometry(config)
     num_tables = len(orders) * heads
     embedding = np.asarray(_get(params, ("embedding", "embedding")))
@@ -308,8 +314,8 @@ def _tensors(params, config, bits, group, audio=None):
 
     ts.append(_fp16("final_norm", params["stack"]["final_norm"]["scale"]))
     ts += _head_tensors(params, group)
-    if audio is not None:
-        ts += _audio_tensors(params, audio, bits, group)
+    if tail is not None:
+        ts += tail(params, bits, group)
     return ts
 
 
@@ -318,33 +324,37 @@ HADAMARD = ("d1", "d2", "b2", "d3", "d4", "w1a", "w1b", "w2a", "w2b", "w3a", "w3
 PROJ = ("q_proj", "k_proj", "v_proj", "gate_proj", "out_proj")
 
 
-def _audio_tensors(params, cfg, bits, group):
-    from .whistle import mel_matrix
-    ts = [_Tensor("audio.manifest", FP32, (13,), np.asarray([
-        AUDIO_MANIFEST_MAGIC, 1, cfg.text, cfg.enc_layers, cfg.enc_lanes, cfg.conv_kernel, cfg.stem,
-        cfg.stem_stages, cfg.mels, cfg.rate, cfg.fft, cfg.win, cfg.hop], np.float32).tobytes())]
+def _proj(prefix, p, bits, group, i):
+    return [_q(f"{prefix}.{n}", np.asarray(p[n]["kernel"][i]).T, bits, group) for n in PROJ]
 
-    def proj(prefix, p, i):
-        return [_q(f"{prefix}.{n}", np.asarray(p[n]["kernel"][i]).T, bits, group) for n in PROJ]
 
+def _cross_tensors(params, layers, bits, group):
     b = params["stack"]["layers"]["block"]
     ca = b["cross_attn"]
-    for i in range(cfg.dec_layers):
+    ts = []
+    for i in range(layers):
         ts.append(_fp16(f"layer{i:02d}.cross_norm", b["cross_norm"]["scale"][i]))
-        ts += proj(f"layer{i:02d}.cross", ca, i)
+        ts += _proj(f"layer{i:02d}.cross", ca, bits, group, i)
         ts += [
             _fp16(f"layer{i:02d}.cross_q_norm", ca["q_norm"]["scale"][i]),
             _fp16(f"layer{i:02d}.cross_k_norm", ca["k_norm"]["scale"][i]),
             _fp16(f"layer{i:02d}.post_cross_norm", b["post_cross_norm"]["scale"][i]),
             _fp16(f"layer{i:02d}.cross_gate", np.asarray(b["cross_gate"][i]).reshape(1)),
         ]
-    ts.append(_fp16("pe_gate", np.asarray(params["pe_gate"]).reshape(1)))
+    return ts + [_fp16("pe_gate", np.asarray(params["pe_gate"]).reshape(1))]
+
+
+def audio_tensors(params, bits, group, cfg):
+    from .whistle import mel_matrix
+    ts = [_fp32("audio.manifest", [AUDIO_MANIFEST_MAGIC, 1, cfg.text, cfg.enc_layers, cfg.enc_lanes, cfg.conv_kernel,
+                                   cfg.stem, cfg.stem_stages, cfg.mels, cfg.rate, cfg.fft, cfg.win, cfg.hop])]
+    ts += _cross_tensors(params, cfg.dec_layers, bits, group)
 
     e = params["encoder"]["layers"]["block"]
     for i in range(cfg.enc_layers):
         ts += [_fp16(f"encoder{i:02d}.{n}", e[n]["scale"][i]) for n in (
             "pre_hada_norm_0", "ZCRMSNorm_0", "post_attn_norm", "conv_norm", "conv_out_norm", "pre_hada_norm")]
-        ts += proj(f"encoder{i:02d}", e["self_attn"], i)
+        ts += _proj(f"encoder{i:02d}", e["self_attn"], bits, group, i)
         ts += [
             _fp16(f"encoder{i:02d}.q_norm", e["self_attn"]["q_norm"]["scale"][i]),
             _fp16(f"encoder{i:02d}.k_norm", e["self_attn"]["k_norm"]["scale"][i]),
@@ -470,9 +480,9 @@ def read_tokenizer_blob(path):
     raise ValueError(f"{path} carries no tokenizer")
 
 
-def _pack_cact(params, config, bits, group, tokenizer, kv_window=0, audio=None):
+def _pack_cact(params, config, bits, group, tokenizer, kv_window=0, tail=None):
     params = {k: v for k, v in params.items()}
-    ts = _tensors(params, config, bits, group, audio)
+    ts = _tensors(params, config, bits, group, tail)
     vocab = int(config.vocab_size)
     out_vocab = int(getattr(config, "out_vocab", 0) or 0)
     if out_vocab > vocab:
@@ -527,11 +537,27 @@ def _pack_cact(params, config, bits, group, tokenizer, kv_window=0, audio=None):
 
 
 def write_export(params, config, path, bits=WEIGHT_BITS, group=128, tokenizer=None,
-                 kv_window=0, audio=None):
-    buf, n = _pack_cact(params, config, bits, group, tokenizer, kv_window, audio)
+                 kv_window=0, tail=None):
+    buf, n = _pack_cact(params, config, bits, group, tokenizer, kv_window, tail)
     with open(path, "wb") as f:
         f.write(buf)
     return {"path": path, "bytes": len(buf), "tensors": n}
+
+
+def overwrite_tensors(path, tensors):
+    with open(path, "r+b") as f:
+        raw = f.read()
+        count, codebook = struct.unpack_from(_HDR_FMT, raw)[1:3]
+        start = struct.calcsize(_HDR_FMT) + codebook * 4
+        for index, t in tensors.items():
+            rec = struct.unpack_from(_REC_FMT, raw, start + index * REC_SIZE) if index < count else None
+            found = rec and (rec[0], tuple(rec[3:3 + rec[1]]), rec[8], rec[9], rec[10])
+            wanted = (t.dtype, t.shape, len(t.blob), t.group, t.bits)
+            if found != wanted:
+                raise ValueError(f"{path}: tensor {index} is (dtype, shape, bytes, group, bits) {found}, "
+                                 f"its replacement {t.name} is {wanted}")
+            f.seek(rec[7])
+            f.write(t.blob)
 
 
 def read_export(path):
