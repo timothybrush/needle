@@ -1,5 +1,6 @@
 from cactus.agent import text
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,8 +52,8 @@ class FakePlatform(BaseHTTPRequestHandler):
                 self._error(429, "rate_limited", {"Retry-After": "1"})
             else:
                 self._json(200, {"plan": "standard", "limits": {"jobs": 10}, "usage": {"jobs": 1}})
-        elif self.path == "/v1/models/cactus-3":
-            self._json(200, {"id": "cactus-3", "object": "model", "owned_by": "cactus", "depth": 20, "variants": []})
+        elif self.path == "/v1/models/needle-3":
+            self._json(200, {"id": "needle-3", "object": "model", "owned_by": "cactus", "depth": 20, "variants": []})
         elif self.path == "/v1/models/model-1":
             self._json(200, {"id": "model-1", "object": "model", "owned_by": "me", "name": "smart-home", "depth": 8,
                              "variants": [{"id": "model-1-8", "depth": 8, "is_full": True, "bytes": 5},
@@ -144,7 +145,7 @@ def test_finetune_uploads_submits_waits_and_downloads(server, tmp_path):
     assert state["uploaded"] == train.read_bytes()
     put = next(r for r in state["requests"] if r[0] == "PUT")
     assert put[1] == "/upload/0123" and put[2] is None
-    assert state["submitted"] == {"model": "cactus-3", "training_files": ["file-0123"],
+    assert state["submitted"] == {"model": "needle-3", "training_files": ["file-0123"],
                                   "validation_files": ["file-val"], "test_files": ["file-test"],
                                   "max_depth": 20, "suffix": "smart-home"}
 
@@ -175,6 +176,37 @@ def test_errors_carry_code_param_and_url(server, tmp_path):
 
     state["rate_limit_once"] = True
     assert client.billing()["plan"] == "standard"
+
+
+@pytest.mark.parametrize("reply", [
+    b"",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{",
+    None,
+], ids=["dropped", "cut", "stalled"])
+def test_a_lost_connection_is_a_platform_error(reply):
+    from cactus.platform import Platform, PlatformError
+
+    done = threading.Event()
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        def answer():
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                if reply is None:
+                    done.wait(10)
+                else:
+                    connection.sendall(reply)
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+        try:
+            with pytest.raises(PlatformError) as caught:
+                Platform(api_key="needle_ft_test", base_url=base, timeout=0.5).billing()
+        finally:
+            done.set()
+            thread.join()
+    assert caught.value.code == "network_error"
 
 
 def test_a_failed_download_keeps_the_file_it_would_replace(server, tmp_path):
