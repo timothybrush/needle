@@ -24,6 +24,16 @@ def test_collect_tools_dedups_by_name():
     assert [t["name"] for t in _collect_tools(examples)] == ["a", "b", "c"]
 
 
+def test_collect_tools_reads_openai_form():
+    from cactus.model.generate import _collect_tools
+
+    lights = {"name": "set_lights", "parameters": {"type": "object"}}
+    weather = {"name": "get_weather", "parameters": {"type": "object"}}
+    examples = [{"messages": [], "tools": [{"type": "function", "function": lights}]},
+                {"query": "q", "tools": [weather], "answers": []}]
+    assert _collect_tools(examples) == [lights, weather]
+
+
 def test_generate_examples_attaches_tools(monkeypatch):
     from cactus.model import generate
 
@@ -86,6 +96,23 @@ def test_generate_dataset_dedups_and_terminates(monkeypatch):
                         lambda tools, n=1, **k: [{"tools": tools, "query": "same", "answers": []}])
     rows = generate.generate_dataset([{"name": "f"}], 5, batch_size=1, workers=2)
     assert len(rows) == 1
+
+
+def test_generate_dataset_retries_a_failed_batch_for_small_targets(monkeypatch):
+    from cactus.model import generate
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    unique, calls = _unique_generator(), []
+
+    def flaky(tools, n=1, **k):
+        calls.append(n)
+        if len(calls) == 1:
+            raise RuntimeError("HTTP Error 502: Bad Gateway")
+        return unique(tools, n)
+
+    monkeypatch.setattr(generate, "generate_examples", flaky)
+    rows = generate.generate_dataset([{"name": "f"}], 10, batch_size=25, workers=1)
+    assert len(rows) == 10
 
 
 def test_augment_jsonl_appends_generated(monkeypatch, tmp_path):
